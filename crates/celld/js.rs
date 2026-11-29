@@ -1376,7 +1376,7 @@ fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, celld_logic:
 /// counter (`asyncrt::NEXT_ID`) and an id names exactly one resolver. But that
 /// makes an id-allocation bug into cross-isolate handle confusion, where this
 /// makes it a miss.
-type PromiseMap = HashMap<u64, v8::Global<v8::PromiseResolver>>;
+type PromiseMap = HashMap<u64, promise_context::Completion>;
 
 /// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
 /// as [`promises`]: the turn that observes a cancellation need not be on the
@@ -1392,7 +1392,7 @@ fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseRes
         .promises
         .lock()
         .unwrap()
-        .insert(id, r);
+        .insert(id, promise_context::Completion::Resolve(r));
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
@@ -1401,7 +1401,7 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
         Some(g) => g,
         None => return,
     };
-    let r = v8::Local::new(tc, g);
+    let Some(r) = g.run(tc) else { return };
     match res {
         Ok(asyncrt::OpOut::Str(v)) => {
             let s = v8::String::new(tc, &v).unwrap();
@@ -2437,6 +2437,8 @@ enum EgressPolicy {
 #[derive(Default)]
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
+    modern_promises: bool,
+    promise_handlers: OnceLock<[v8::Global<v8::Function>; 2]>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
@@ -4009,18 +4011,26 @@ fn restore_trace(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>
 fn install_io_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     context: &IoContext,
-) -> Option<v8::Local<'s, v8::Value>> {
+) -> Option<(v8::Local<'s, v8::Value>, Option<promise_context::TagScope>)> {
     let (id, _) = context.continuation.as_ref()?;
     let previous = scope.get_continuation_preserved_embedder_data();
-    let frame = cped_frame(scope);
-    let trace = cped_trace(scope);
-    let token: v8::Local<v8::Value> = v8::BigInt::new_from_u64(scope, *id).into();
-    set_cped(scope, frame, trace, token);
-    Some(previous)
+    let tag = promise_context::enter(scope, context, *id);
+    // Stateless turns use the native promise scope. Untagged reactions use
+    // the executing turn, including reactions to module-initialized promises.
+    if tag.is_none() {
+        let frame = cped_frame(scope);
+        let trace = cped_trace(scope);
+        let token = v8::BigInt::new_from_u64(scope, *id);
+        set_cped(scope, frame, trace, token.into());
+    }
+    Some((previous, tag))
 }
 
-fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
-    if let Some(previous) = previous {
+fn restore_io_context(
+    scope: &mut v8::PinScope,
+    previous: Option<(v8::Local<v8::Value>, Option<promise_context::TagScope>)>,
+) {
+    if let Some((previous, _tag)) = previous {
         scope.set_continuation_preserved_embedder_data(previous);
     }
 }
@@ -4216,7 +4226,10 @@ impl Worker {
                 // A handler that returned an already-resolved promise is
                 // finished before it ever suspends, and must not wait for an
                 // op it will never start.
+                let _current = CurrentGuard::enter(entry.context.clone());
+                let previous_io_context = install_io_context(tc, &entry.context);
                 let ops = finish_turn(tc, &mut entry);
+                restore_io_context(tc, previous_io_context);
                 (Some(*entry), ops)
             }
             Begun::Threw(failure) => {
@@ -4272,6 +4285,7 @@ impl Worker {
         let tc = &mut tc.init();
 
         advance_io_time(tc);
+        let _current = CurrentGuard::enter(entry.context.clone());
         let previous_io_context = install_io_context(tc, &entry.context);
         let previous = install_trace(tc, entry.trace.as_ref());
         entry.context.begin_cpu_turn();
@@ -4342,6 +4356,7 @@ impl Worker {
         let tc = &mut tc.init();
 
         advance_io_time(tc);
+        let _current = CurrentGuard::enter(entry.context.clone());
         let previous_io_context = install_io_context(tc, &entry.context);
         let previous = install_trace(tc, entry.trace.as_ref());
         entry.context.begin_cpu_turn();
@@ -4565,14 +4580,17 @@ fn begin<'s>(
     // option also applies to RPC and cell events, but those events have no
     // report to consume retained logs, so enabling capture for them only
     // holds records until their IoContext retires.
-    let context = IoContext::with_options(
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
         effective_resource_limits(runtime_state.resource_limits, invocation_limits),
         tail_reporting,
+        true,
     );
     if let Some(stream_id) = body.stream_id() {
         context.own_body_stream(stream_id);
     }
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let target = match entrypoint {
         Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
@@ -4598,6 +4616,7 @@ fn begin<'s>(
         Ok(Started::Threw) => {
             let cpu_error = context.finish_cpu_turn().err();
             drop(guard);
+            restore_io_context(tc, previous_io_context);
             return Begun::Threw(Box::new(BegunFailure {
                 answer: Answer::Fetch(reply),
                 cpu_error,
@@ -4609,6 +4628,7 @@ fn begin<'s>(
     match promise {
         Ok((promise, active_request_id)) => {
             tc.perform_microtask_checkpoint();
+            restore_io_context(tc, previous_io_context);
             let entry = InFlight {
                 runtime_state,
                 promise: v8::Global::new(tc, promise),
@@ -4642,6 +4662,7 @@ fn begin<'s>(
                 report.record_failure(format!("{error:#}"));
                 report.finish(&context);
             }
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -4663,11 +4684,15 @@ fn begin_entrypoint_rpc(
     invocation_limits: Option<ResourceLimits>,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(effective_resource_limits(
-        actor_runtime_state(tc).resource_limits,
-        invocation_limits,
-    ));
+    let runtime_state = actor_runtime_state(tc);
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
+        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
+        false,
+        true,
+    );
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
@@ -4703,6 +4728,7 @@ fn begin_entrypoint_rpc(
     match started {
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
+            restore_io_context(tc, previous_io_context);
             let entry = InFlight {
                 runtime_state: actor_runtime_state(tc),
                 promise: v8::Global::new(tc, promise),
@@ -4733,6 +4759,7 @@ fn begin_entrypoint_rpc(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -4922,8 +4949,11 @@ fn begin_queue(
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    let runtime_state = actor_runtime_state(tc);
+    let context =
+        IoContext::tracked_with_options(&runtime_state, runtime_state.resource_limits, false, true);
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let dispatch = internal_function(tc, "__dispatchEntrypointQueue")?;
@@ -4942,6 +4972,7 @@ fn begin_queue(
     match started {
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
+            restore_io_context(tc, previous_io_context);
             let entry = InFlight {
                 runtime_state: actor_runtime_state(tc),
                 promise: v8::Global::new(tc, promise),
@@ -4972,6 +5003,7 @@ fn begin_queue(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -5824,6 +5856,7 @@ impl Worker {
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
+            modern_promises: compat.handle_cross_request_promise_resolution,
             egress: config.egress.clone(),
             resource_limits: config.resource_limits,
             tail_reporting: config.tail_reporting,
@@ -5853,6 +5886,7 @@ impl Worker {
             let tc = std::pin::pin!(v8::TryCatch::new(cs));
             let scope = &mut tc.init();
 
+            promise_context::configure(scope, compat.handle_cross_request_promise_resolution);
             let arguments = install_ops(scope);
             install_prelude(scope, &arguments)?; // Web Platform APIs
             install_harness(scope, &arguments)?; // DO object model + minimal Response
@@ -6301,6 +6335,7 @@ impl Worker {
         let out = match begun {
             Begun::Running(mut entry) => {
                 entry.trace = trace;
+                let _current = CurrentGuard::enter(entry.context.clone());
                 let previous_io_context = install_io_context(tc, &entry.context);
                 let ops = finish_turn(tc, &mut entry);
                 restore_io_context(tc, previous_io_context);
@@ -6342,6 +6377,7 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
+        let _current = CurrentGuard::enter(entry.context.clone());
         let previous_io_context = install_io_context(tc, &entry.context);
         let previous = install_trace(tc, entry.trace.as_ref());
         entry.context.begin_cpu_turn();
@@ -6366,6 +6402,12 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
+        // Revalidate after acquiring the isolate. The preceding turn may have
+        // resumed this reaction and handed over its first native operation.
+        if entry.context.has_handed_ops() {
+            return Vec::new();
+        }
+        let _current = CurrentGuard::enter(entry.context.clone());
         let previous_io_context = install_io_context(tc, &entry.context);
         let previous = install_trace(tc, entry.trace.as_ref());
         entry.context.begin_cpu_turn();
@@ -9400,7 +9442,7 @@ fn op_http_stream_cancel(
 
 fn op_response_stream_create(
     scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
@@ -9413,6 +9455,9 @@ fn op_response_stream_create(
         scope.throw_exception(exception);
         return;
     };
+    if args.get(0).is_true() {
+        current_context().own_body_stream(stream_id);
+    }
     rv.set(v8::Number::new(scope, stream_id as f64).into());
 }
 
@@ -11012,6 +11057,10 @@ pub struct IoContext {
     /// driver consumes these IDs only when the request has no native work, so
     /// it can reject the calls instead of timing out the enclosing event.
     pending_events: Mutex<HashSet<u64>>,
+    /// Per-invocation V8 identity for stateless Worker events.
+    promise_tag: Option<OnceLock<v8::Global<v8::Array>>>,
+    retired: OnceLock<tokio::sync::watch::Sender<()>>,
+    settlement_batch: Mutex<Weak<promise_context::SettlementBatch>>,
     /// The invocation-local subrequest budget. The count lives with the
     /// request context, so two concurrent calls into one loaded isolate never
     /// spend one another's allowance.
@@ -11195,6 +11244,9 @@ impl IoContext {
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             pending_events: Mutex::new(HashSet::new()),
+            promise_tag: None,
+            retired: OnceLock::new(),
+            settlement_batch: Mutex::default(),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
             redirect_client: OnceLock::new(),
@@ -11208,48 +11260,27 @@ impl IoContext {
         })
     }
 
-    fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
+    fn tracked_with_options(
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+        stateless: bool,
+    ) -> Arc<Self> {
         let id = allocate_io_context_id();
-        let context = Arc::new(Self {
-            continuation: Some((id, Arc::downgrade(runtime_state))),
-            call_chains: Mutex::new(CallChains::default()),
-            events: Mutex::new(IoEventState::default()),
-            vfs: OnceLock::new(),
-            sockets: Mutex::new(Vec::new()),
-            rewriters: Mutex::new(Vec::new()),
-            tcp_sockets: Mutex::new(Vec::new()),
-            input_gates: Mutex::new(InputGateClaims::default()),
-            cross_entry_gates: CrossEntryGateClaims::default(),
-            body_streams: Mutex::new(HashMap::new()),
-            ws_capture: Mutex::new(Vec::new()),
-            egress: Mutex::new(Vec::new()),
-            handed: Mutex::new(Some(Vec::new())),
-            handed_len: AtomicUsize::new(0),
-            handed_wake: tokio::sync::Notify::new(),
-            pending_events: Mutex::new(HashSet::new()),
-            subrequest_limit: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.sub_requests),
-            subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
-            cpu_limit_nanos: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.cpu_ms)
-                .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
-            cpu_used_nanos: AtomicU64::new(0),
-            cpu_turn: Mutex::new(None),
-            // Tracked contexts drive cell and RPC events. Dynamic Worker tail
-            // reports currently belong only to fetch jobs, whose untracked
-            // context is constructed from the report sender in `begin`.
-            tail_reporting: false,
-            tail_logs: Mutex::new(TailLogCapture::default()),
-        });
+        let mut context = Self::with_options(limits, tail_reporting);
+        let fresh = Arc::get_mut(&mut context).expect("new request context");
+        fresh.promise_tag = stateless.then(OnceLock::new);
+        fresh.continuation = Some((id, Arc::downgrade(runtime_state)));
         runtime_state
             .io_contexts
             .lock()
             .unwrap()
             .insert(id, Arc::downgrade(&context));
         context
+    }
+
+    fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
+        Self::tracked_with_options(runtime_state, runtime_state.resource_limits, false, false)
     }
 
     /// Take an op that another event's turn enqueued for this event.
@@ -11340,7 +11371,20 @@ impl IoContext {
     fn close_handed_ops(&self) -> Vec<HandedOp> {
         let mut handed = self.handed.lock().unwrap();
         self.handed_len.store(0, Ordering::Release);
+        if let Some(retired) = self.retired.get() {
+            retired.send_replace(());
+        }
         handed.take().unwrap_or_default()
+    }
+
+    fn retirement(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let handed = self.handed.lock().unwrap();
+        handed.as_ref()?;
+        Some(
+            self.retired
+                .get_or_init(|| tokio::sync::watch::channel(()).0)
+                .subscribe(),
+        )
     }
 
     fn begin_event(&self) {
@@ -12479,6 +12523,7 @@ fn op_text_decoder_free(
 #[doc(hidden)]
 pub mod bootstrap;
 pub mod modules;
+mod promise_context;
 mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,

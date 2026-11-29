@@ -157,6 +157,7 @@ urlpattern = "=0.4.2"
 # Shared isolates need v8::Locker and Send Globals:
 # denoland/rusty_v8#2044 and #2045. Both ship in 152.1.0, so this is an
 # ordinary dependency again — no path override, and no hand-built archive.
-v8 = "152.1"
+# The struct layout and promise callbacks in tools/workerd-v8 target this ABI.
+v8 = "=152.1.0"
 # 1.0.10 drops the emSign ECC root, whose intermediate CA keys are public.
 webpki-roots = "1.0.10"
