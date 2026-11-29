@@ -585,14 +585,17 @@ globalThis.console = {
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 // Move one request body through a host subrequest seam. A body that already
 // names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+// stream can transfer incrementally into a loaded Worker using the same
+// bounded producer as a streamed response.
+const __subrequestBody = async (req, absent = false, streamGenerated = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
   const streamId = req.body?.__celldStreamId;
   if (streamId === undefined) {
     req.bodyUsed = true;
+    if (streamGenerated && req.body !== null)
+      return { body: new Uint8Array(), streamId: __bridgeResponseStream(req.body, null, true) };
     return { body: await req._consume(), streamId: undefined };
   }
   // The receiver now owns the one host source. Lock the wrapper so a later
@@ -3249,7 +3252,7 @@ __celld.__makeLoader = () => {
         // The loaded worker rebuilds a `Headers` from these pairs, so a
         // repeat and its casing survive the isolate boundary.
         const headers = JSON.stringify(req.headers.__celldHeaderList);
-        const { body, streamId } = await __subrequestBody(req);
+        const { body, streamId } = await __subrequestBody(req, false, true);
         const loaded = __loader_fetch(
           id, req.url, req.method, body, headers, streamId, entrypoint,
           propsSc === undefined ? new Uint8Array() : propsSc,
@@ -11381,16 +11384,17 @@ __celld.__fs = __fsNamespaceProxy(
   __fsNamespaceNames,
   ["readdirSync", "readlinkSync"],
 );
-const __bridgeResponseStream = (body, requestControllers) => {
-  const streamId = __response_stream_create();
+const __bridgeResponseStream = (body, requestControllers, requestBody = false) => {
+  const streamId = __response_stream_create(requestBody);
   const pump = (async () => {
     const reader = body.getReader();
-    const consumerClosed = __response_stream_closed(streamId)
-      .then((status) => status === "cancelled"
-        ? { consumerClosed: true }
-        : new Promise(() => {}));
+    // An upload observes a disconnected destination on its next write. A
+    // loaded Worker may return while the caller still has an open producer.
+    // Responses, on the other hand, propagate a client disconnect immediately.
+    const consumerClosed = requestBody ? undefined : __response_stream_closed(streamId)
+      .then((status) => status === "cancelled" ? null : new Promise(() => {}));
     const cancelProducer = async () => {
-      const reason = new Error("The client has disconnected");
+      const reason = new Error(requestBody ? "Network connection lost." : "The client has disconnected");
       for (const controller of requestControllers || []) {
         if (!controller.signal.aborted) controller.abort(reason);
       }
@@ -11401,19 +11405,17 @@ const __bridgeResponseStream = (body, requestControllers) => {
     };
     try {
       for (;;) {
-        const result = await Promise.race([
-          reader.read().then((read) => ({ read })),
-          consumerClosed,
-        ]);
-        if (result.consumerClosed) {
+        const read = reader.read();
+        const result = consumerClosed ? await Promise.race([read, consumerClosed]) : await read;
+        if (result === null) {
           await cancelProducer();
           return;
         }
-        if (result.read.done) {
+        if (result.done) {
           await __response_stream_close(streamId, "");
           return;
         }
-        const bytes = __bodyBytes(result.read.value);
+        const bytes = __bodyBytes(result.value);
         for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
           await __response_stream_write(
             streamId,

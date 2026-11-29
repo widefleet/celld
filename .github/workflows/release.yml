@@ -33,8 +33,31 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  arm64-v8:
+    name: Cross-build Linux arm64 V8
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name || github.sha }}
+      - name: Build the arm64 archive using Linux x64 host tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-unknown-linux-gnu
+          export RUSTUP_TOOLCHAIN="$RUST_VERSION"
+          archive=$(python3 tools/workerd-v8/build.py --target aarch64-unknown-linux-gnu)
+          mkdir -p out
+          cp "$archive" "$(dirname "$archive")/sha256" out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v8-linux-arm64
+          path: out/
+          if-no-files-found: error
+
   build-celld:
     name: Build celld ${{ matrix.target }}
+    needs: arm64-v8
     if: github.event_name != 'release'
     strategy:
       fail-fast: false
@@ -47,15 +70,39 @@ jobs:
           - runner: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v6
+
+      - name: Select Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+
+      - if: matrix.target == 'aarch64-unknown-linux-gnu'
+        uses: actions/download-artifact@v4
+        with:
+          name: v8-linux-arm64
+          path: tools/workerd-v8/aarch64-unknown-linux-gnu
+
+      - if: matrix.target != 'aarch64-unknown-linux-gnu'
+        id: v8
+        run: |
+          key=$(python3 tools/workerd-v8/build.py --cache-key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - if: matrix.target != 'aarch64-unknown-linux-gnu'
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/workerd-v8/${{ steps.v8.outputs.key }}/librusty_v8.a
+            target/workerd-v8/${{ steps.v8.outputs.key }}/sha256
+          key: workerd-v8-${{ steps.v8.outputs.key }}
 
       - name: Build
         run: |
           set -euo pipefail
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          rustup default "$RUST_VERSION"
+          RUSTY_V8_ARCHIVE=$(python3 tools/workerd-v8/build.py)
+          export RUSTY_V8_ARCHIVE
           cargo test --release --locked -p celld aes_kw_tests
           cargo build --release --locked
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
@@ -66,7 +113,7 @@ jobs:
           node-version: 24
 
       - name: Verify Web Crypto key wrapping through the native runtime
-        run: CELLD_BINARY="$PWD/target/release/celld" node --test tests/aes-kw.test.mjs
+        run: CELLD_BINARY="$PWD/target/release/celld" node --test tests/*.test.mjs
 
       - name: Package
         run: |
@@ -91,7 +138,7 @@ jobs:
     name: Container smoke build
     if: github.event_name != 'release'
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: read
@@ -135,6 +182,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: celld-*
           path: assets
           merge-multiple: true
 
@@ -204,6 +252,7 @@ jobs:
     # unexpanded matrix expression; GitHub still appends the platform when
     # the job actually runs.
     name: Build container
+    needs: arm64-v8
     if: github.event_name == 'release'
     strategy:
       fail-fast: false
@@ -216,7 +265,7 @@ jobs:
             platform: linux/arm64
             suffix: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
@@ -224,6 +273,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.release.tag_name }}
+
+      - if: matrix.suffix == 'arm64'
+        uses: actions/download-artifact@v4
+        with:
+          name: v8-linux-arm64
+          path: tools/workerd-v8/aarch64-unknown-linux-gnu
 
       - name: Resolve and validate the release tag
         run: |

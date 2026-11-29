@@ -11,10 +11,16 @@ ARG CELLD_PROFILE=release
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY tools/workerd-v8 ./tools/workerd-v8
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3 && \
+    rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=celld-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=celld-target-${TARGETARCH},target=/src/target,sharing=locked \
     mkdir -p /out && \
+    RUSTY_V8_ARCHIVE=$(python3 tools/workerd-v8/build.py) && \
+    export RUSTY_V8_ARCHIVE && \
     cargo build --profile "${CELLD_PROFILE}" --locked -p celld && \
     install -m 755 "target/${CELLD_PROFILE}/celld" /out/celld
 
@@ -30,6 +36,8 @@ RUN apt-get update && \
 RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=celld-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=celld-target-${TARGETARCH},target=/src/target,sharing=locked \
+    RUSTY_V8_ARCHIVE=$(python3 tools/workerd-v8/build.py) && \
+    export RUSTY_V8_ARCHIVE && \
     cargo test --profile "${CELLD_PROFILE}" --locked && \
     cargo clippy --profile "${CELLD_PROFILE}" --all-targets --locked -- -D warnings
 

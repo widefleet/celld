@@ -295,6 +295,11 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         date.is_some_and(|date| date >= since)
     };
     js::Compat {
+        handle_cross_request_promise_resolution: switch(
+            "handle_cross_request_promise_resolution",
+            "no_handle_cross_request_promise_resolution",
+            "2024-10-14",
+        ),
         delete_all_deletes_alarm: switch(
             "delete_all_deletes_alarm",
             "delete_all_preserves_alarm",

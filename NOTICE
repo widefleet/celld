@@ -23,6 +23,11 @@ at:
 
 The exact versions are recorded in Cargo.lock.
 
+The native V8 build includes adaptations of the promise context tagging
+and cross-request settlement patches from Cloudflare's workerd
+(v1.20261127.1, https://github.com/cloudflare/workerd/tree/v1.20261127.1/patches/v8).
+The applied source changes are in tools/workerd-v8.
+
 All other dependencies are under permissive licenses (Apache-2.0, MIT,
 BSD-3-Clause, ISC, Unicode-3.0, Zlib, BSL-1.0, CC0-1.0,
 CDLA-Permissive-2.0); Cargo.lock lists them.

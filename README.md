@@ -1,8 +1,9 @@
 # celld
 
 This is Widefleet's fork of [denoland/celld](https://github.com/denoland/celld),
-based on v0.6.3. It adds Web Crypto AES-KW support for OAuth key wrapping.
-Fork builds use the `0.6.3-widefleet.1` version and are distributed from this
+based on v0.6.3. It adds Web Crypto AES-KW support for OAuth key wrapping and
+workerd's handling of promises shared between requests.
+Fork builds use the `0.6.3-widefleet.2` version and are distributed from this
 repository's releases. The upstream license and notices are preserved.
 
 Self-hosted, distributed **Durable Objects**.
@@ -78,7 +79,7 @@ For Linux x86-64, install the pinned fork binary and verify its checksum:
 ```sh
 (
   set -eu
-  celld_version=0.6.3-widefleet.1
+  celld_version=0.6.3-widefleet.2
   celld_target=x86_64-unknown-linux-gnu
   celld_download=$(mktemp -d)
   trap 'rm -rf "$celld_download"' EXIT
@@ -112,13 +113,44 @@ rm "$HOME/.local/bin/celld"
 rm "$HOME/.local/share/celld/LICENSE" "$HOME/.local/share/celld/NOTICE"
 ```
 
+## Build from source
+
+celld uses workerd's V8 promise context callbacks. Build the native archive
+for the current host before invoking Cargo. The preparation script requires
+Python 3, Git, curl and tar. It verifies the source downloads and
+caches the archive under the Cargo target directory.
+
+The source patches target rusty_v8 152.1.0 and its V8 revision
+`c4ca1eccb90c5464d826b7713dc27178a53b0cfe`. They port Cloudflare's
+[promise context tagging](https://github.com/cloudflare/workerd/blob/v1.20261127.1/patches/v8/2023-06-22-Implement-Promise-Context-Tagging.patch)
+and [cross-request settlement](https://github.com/cloudflare/workerd/blob/v1.20261127.1/patches/v8/2026-06-05-Implement-cross-request-context-promise-resolve-handling.patch).
+
+```sh
+RUSTY_V8_ARCHIVE=$(python3 tools/workerd-v8/build.py)
+export RUSTY_V8_ARCHIVE
+cargo build --release --locked -p celld
+```
+
+For Linux arm64, build V8 on Linux x64 with the same Rust version used by
+the arm64 build. Chromium's pinned Linux compiler tools run on x64.
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+archive=$(python3 tools/workerd-v8/build.py --target aarch64-unknown-linux-gnu)
+```
+
+Copy the resulting archive and its sibling `sha256` file into
+`tools/workerd-v8/aarch64-unknown-linux-gnu/` in the arm64 checkout. The
+normal Cargo and Docker builds above and below verify the archive before
+using it. The release workflow transfers both files within the same run.
+
 ## Container
 
 The release image contains the `celld` binary and is published for Linux
 x86-64 and ARM64:
 
 ```sh
-docker run --rm ghcr.io/widefleet/celld:0.6.3-widefleet.1 --version
+docker run --rm ghcr.io/widefleet/celld:0.6.3-widefleet.2 --version
 ```
 
 Persist the runtime's local state and pass the standard AWS credential
@@ -132,7 +164,7 @@ docker run --rm --network host \
   -e AWS_SESSION_TOKEN \
   -e CELLD_WATCH=/var/lib/celld/state \
   -v celld-state:/var/lib/celld \
-  ghcr.io/widefleet/celld:0.6.3-widefleet.1 \
+  ghcr.io/widefleet/celld:0.6.3-widefleet.2 \
   --bucket s3://my-cells-bucket \
   --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
   --region auto \

@@ -1,0 +1,92 @@
+diff --git a/build.rs b/build.rs
+index 8d67902..2661741 100644
+--- a/build.rs
++++ b/build.rs
+@@ -141,7 +141,11 @@ fn main() {
+     }
+ 
+     build_v8(is_asan);
+-    build_binding();
++    if env::var_os("RUSTY_V8_SRC_BINDING_PATH").is_some() {
++      print_prebuilt_src_binding_path();
++    } else {
++      build_binding();
++    }
+ 
+     return;
+   }
+diff --git a/src/binding.cc b/src/binding.cc
+index c832d13..36b55f5 100644
+--- a/src/binding.cc
++++ b/src/binding.cc
+@@ -4988,3 +4988,4 @@ size_t simdutf__binary_to_base64(const char* input, size_t length, char* output,
+ }
+ 
+ }  // extern "C"
++#include "workerd_promise.inc"
+diff --git a/src/workerd_promise.inc b/src/workerd_promise.inc
+new file mode 100644
+index 0000000..ff9f6d3
+--- /dev/null
++++ b/src/workerd_promise.inc
+@@ -0,0 +1,60 @@
++// Bindings for workerd's two V8 promise context callbacks. Tags belong to the
++// embedder. The three own elements are the owner id and its follow and defer
++// handlers, created before the tag is exposed to V8.
++namespace {
++using Continue = std::function<void(v8::Isolate*, v8::Local<v8::Data>,
++                                    v8::Local<v8::Value>)>;
++
++v8::MaybeLocal<v8::Promise> Follow(v8::Local<v8::Context> context,
++                                   v8::Local<v8::Promise> promise,
++                                   v8::Local<v8::Object> tag) {
++  auto follow = tag->Get(context, 1).ToLocalChecked().As<v8::Function>();
++  v8::Local<v8::Value> args[] = {tag->Get(context, 0).ToLocalChecked(), promise};
++  v8::Local<v8::Value> result;
++  if (!follow->Call(context, tag, 2, args).ToLocal(&result)) return {};
++  return result.As<v8::Promise>();
++}
++
++v8::Maybe<void> Defer(v8::Isolate* isolate, v8::Local<v8::Value> tag_value,
++                      v8::Local<v8::Data> promise, v8::Local<v8::Value> value,
++                      Continue continuation) {
++  auto context = isolate->GetCurrentContext();
++  auto tag = tag_value.As<v8::Object>();
++  auto defer = tag->Get(context, 2).ToLocalChecked().As<v8::Function>();
++  // V8's callback captures the settlement kind. The embedder takes the
++  // callback only once it can deliver to a living owner. The promise and
++  // value travel as ordinary handles, independently traced by V8.
++  auto external = v8::External::New(isolate, &continuation,
++                                    v8::kExternalPointerTypeTagDefault);
++  v8::Local<v8::Value> args[] = {tag->Get(context, 0).ToLocalChecked(),
++                                 promise.As<v8::Promise>(), value, external};
++  v8::Local<v8::Value> result;
++  if (!defer->Call(context, tag, 4, args).ToLocal(&result)) return v8::Nothing<void>();
++  return v8::JustVoid();
++}
++}  // namespace
++
++extern "C" {
++void v8__Workerd__Configure(bool modern) {
++  auto isolate = v8::Isolate::GetCurrent();
++  isolate->SetPromiseCrossContextCallback(Follow);
++  if (modern) isolate->SetPromiseCrossContextResolveCallback(Defer);
++}
++
++void* v8__Workerd__Enter(const v8::Object* tag) {
++  return new v8::Isolate::PromiseContextScope(v8::Isolate::GetCurrent(),
++                                               ptr_to_local(tag));
++}
++void v8__Workerd__Leave(void* scope) {
++  delete static_cast<v8::Isolate::PromiseContextScope*>(scope);
++}
++void* v8__Workerd__Copy(const void* ptr) {
++  return new Continue(*static_cast<const Continue*>(ptr));
++}
++void v8__Workerd__Resume(void* ptr,
++                         const v8::Promise* promise, const v8::Value* value) {
++  (*static_cast<Continue*>(ptr))(v8::Isolate::GetCurrent(),
++                                ptr_to_local(promise), ptr_to_local(value));
++}
++void v8__Workerd__Delete(void* ptr) { delete static_cast<Continue*>(ptr); }
++}
